@@ -1176,6 +1176,10 @@ function confirmarPedido(){
   document.getElementById('resConfirmado').classList.remove('hidden');
   setTimeout(()=>document.getElementById('resConfirmado').scrollIntoView({behavior:'smooth'}),100);
   
+  // Quitar aviso de error de un intento anterior
+  var avisoPrev = document.getElementById('avisoErrorEnvio');
+  if(avisoPrev) avisoPrev.remove();
+
   // Cambiar boton mientras envia
   var btn = document.querySelector('[onclick="confirmarPedido()"]');
   if(btn){ btn.textContent='Registrando...'; btn.disabled=true; }
@@ -1183,7 +1187,8 @@ function confirmarPedido(){
   // Paso 1: Enviar datos del pedido
   enviarAGoogleSheets(function(ok, nroPedido){
     if(!ok){
-      if(btn){ btn.textContent='Confirmar pedido'; btn.disabled=false; }
+      if(btn){ btn.textContent='Reintentar envío'; btn.disabled=false; }
+      mostrarErrorEnvio();
       return;
     }
     
@@ -1247,14 +1252,30 @@ function confirmarPedido(){
   });
 }
 
+function mostrarErrorEnvio(){
+  var resConf = document.getElementById('resConfirmado');
+  if(!resConf) return;
+  var aviso = document.createElement('div');
+  aviso.id = 'avisoErrorEnvio';
+  aviso.style.cssText = 'background:#f8d7da;border:1px solid #dc3545;border-radius:10px;padding:14px 18px;font-size:13px;color:#721c24;margin-bottom:10px;line-height:1.6';
+  aviso.innerHTML = '⚠️ <strong>No pudimos confirmar el registro del pedido.</strong><br>Tocá <strong>«Reintentar envío»</strong>: el pedido no se duplica. Si el problema sigue, avisanos por WhatsApp al 11-5645-5934.';
+  resConf.insertBefore(aviso, resConf.firstChild);
+  // El resumen no debe decir "confirmado" si el registro no se pudo confirmar
+  var titRes = resConf.querySelector('.resumen-title');
+  if(titRes) titRes.textContent = titRes.textContent.replace('✅ Pedido confirmado', '⏳ Pedido SIN confirmar');
+  setTimeout(function(){ aviso.scrollIntoView({behavior:'smooth', block:'center'}); }, 100);
+}
+
 function mostrarConfirmacion(btn, nroPedido, tieneArchivos){
   if(btn){ btn.textContent='✅ Pedido confirmado'; btn.disabled=false; }
   
   var resConf = document.getElementById('resConfirmado');
   if(!resConf) return;
   
-  // Nota de confirmacion
+  // Nota de confirmacion (si ya había una de este pedido, se reemplaza)
+  ['notaPedidoOk','notaPedidoWA'].forEach(function(idn){ var v=document.getElementById(idn); if(v) v.remove(); });
   var nota = document.createElement('div');
+  nota.id = 'notaPedidoOk';
   nota.style.cssText = 'background:#d4edda;border:1px solid #28a745;border-radius:10px;padding:14px 18px;font-size:13px;color:#155724;margin-bottom:10px;font-weight:600';
   var nroTexto = nroPedido ? ' (Pedido #' + nroPedido + ')' : '';
   nota.innerHTML = '✅ <strong>Pedido registrado en la planilla del Estudio</strong>' + nroTexto + '. Natalia ya puede verlo.';
@@ -1263,6 +1284,7 @@ function mostrarConfirmacion(btn, nroPedido, tieneArchivos){
   // Si tiene archivos, mostrar aviso de WhatsApp
   if(tieneArchivos){
     var wa = document.createElement('div');
+    wa.id = 'notaPedidoWA';
     wa.style.cssText = 'background:#fff3cd;border:1px solid #ffc107;border-radius:10px;padding:14px 18px;font-size:13px;color:#856404;margin-bottom:10px;line-height:1.6';
     var nroWA = nroPedido ? ' del Pedido #' + nroPedido : '';
     var waMsg = encodeURIComponent('Hola, le envio la documentacion' + nroWA + ' adjunta.');
@@ -1562,6 +1584,76 @@ function subirPDFEnChunks(base64Data, nombreArchivo, nroPedido, nombreCliente, c
     if(callback) callback(false);
   });
 }
+// ============================================================
+// ENVÍO SEGURO DE PEDIDOS (compartido por formulario y asistente)
+// - Cada pedido lleva un identificador único: si se reintenta, el
+//   servidor reconoce que es el mismo y NO lo duplica.
+// - Va por POST (sin límite de largo) y reintenta solo hasta 3 veces.
+// - Solo informa "ok" cuando el servidor devolvió un número de pedido.
+// ============================================================
+var _envioPedido = null; // { id, cuerpo } del último pedido enviado desde esta página
+
+function _nuevoIdPedido(){
+  return 'p' + Date.now().toString(36) + '-' +
+         Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 8);
+}
+
+function _esperar(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
+function _fetchJSON(url, opciones, timeoutMs){
+  var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, timeoutMs) : null;
+  var opts = Object.assign({}, opciones || {});
+  if(ctrl) opts.signal = ctrl.signal;
+  return fetch(url, opts)
+    .then(function(r){ return r.text(); })
+    .then(function(txt){ if(timer) clearTimeout(timer); return JSON.parse(txt); })
+    .catch(function(e){ if(timer) clearTimeout(timer); throw e; });
+}
+
+function enviarPedidoSeguro(scriptUrl, payload, onIntento){
+  var MAX_INTENTOS = 3;
+  var cuerpoBase = JSON.stringify(payload);
+  // Mismo contenido = mismo identificador (reintento). Contenido distinto = pedido nuevo.
+  if(!_envioPedido || _envioPedido.cuerpo !== cuerpoBase){
+    _envioPedido = { id: _nuevoIdPedido(), cuerpo: cuerpoBase };
+  }
+  var id = _envioPedido.id;
+  var cuerpo = JSON.stringify(Object.assign({}, payload, { idPedido: id }));
+
+  // Pregunta al servidor si ese pedido ya quedó registrado (solo lectura)
+  function consultar(){
+    var u = scriptUrl + '?datos=' + encodeURIComponent(JSON.stringify({ accion: 'consultarPedido', idPedido: id }));
+    return _fetchJSON(u, { method: 'GET' }, 20000)
+      .then(function(d){ return (d && d.registrado === true && d.nroPedido) ? d.nroPedido : null; })
+      .catch(function(){ return null; });
+  }
+
+  function intento(n){
+    if(onIntento){ try{ onIntento(n, MAX_INTENTOS); }catch(e){} }
+    return _fetchJSON(scriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: cuerpo
+      }, 45000)
+      .then(function(d){
+        if(d && d.ok && d.nroPedido) return { ok: true, nroPedido: d.nroPedido };
+        if(d && d.codigo === 'PEDIDO_VACIO') return { ok: false, definitivo: true, error: d.error };
+        throw new Error((d && d.error) || 'Respuesta inválida del servidor');
+      })
+      .catch(function(err){
+        console.error('Envío de pedido — intento ' + n + ' de ' + MAX_INTENTOS + ':', err);
+        // Antes de reintentar: ¿entró igual aunque la respuesta se haya perdido?
+        return _esperar(3000).then(consultar).then(function(nro){
+          if(nro) return { ok: true, nroPedido: nro };
+          if(n < MAX_INTENTOS) return _esperar(2000 * n).then(function(){ return intento(n + 1); });
+          return { ok: false, error: String((err && err.message) || err) };
+        });
+      });
+  }
+  return intento(1);
+}
+
 function enviarAGoogleSheets(callback){
   var SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzma66TR1P6WHj14iRQ9xvZc5xLKR86GGP9mc6uRNV08dxFi11Dz7n5lfbqUaJEqHYTVw/exec';
   
@@ -1578,25 +1670,11 @@ function enviarAGoogleSheets(callback){
     tramites: tramitesSinArchivos
   };
 
-  // Usar GET con datos para evitar CORS
-  var datosStr = encodeURIComponent(JSON.stringify(payload));
-  var url = SCRIPT_URL + '?datos=' + datosStr;
-  
-  fetch(url, { method: 'GET' })
-  .then(function(resp){ return resp.json(); })
-  .then(function(data){
-    if(callback) callback(data.ok, data.nroPedido);
-  })
-  .catch(function(err){
-    console.error('Error enviando a Sheets:', err);
-    // Fallback no-cors
-    fetch(SCRIPT_URL, {
-      method: 'POST',
-      mode: 'no-cors',
-      headers: {'Content-Type': 'text/plain'},
-      body: JSON.stringify(payload)
-    }).catch(function(){});
-    if(callback) callback(true, null);
+  var btn = document.querySelector('[onclick="confirmarPedido()"]');
+  enviarPedidoSeguro(SCRIPT_URL, payload, function(n, max){
+    if(btn && n > 1) btn.textContent = 'Registrando... (intento ' + n + ' de ' + max + ')';
+  }).then(function(res){
+    if(callback) callback(res.ok, res.nroPedido);
   });
 }
 
@@ -1608,6 +1686,7 @@ function cancelarPedido(){
 function nuevoPedido(){
   S={cliente:{tipo:'',ap:'',nom:'',emp:'',tel:'',mail:''},org:'',tipo:'',caracter:'',tramites:[],archivos:{}};
   ctr={tit:0,inh:0,pInh:0};
+  _envioPedido=null;
   document.querySelectorAll('.option-card,.pill,.char-card').forEach(x=>x.classList.remove('selected'));
   document.getElementById('pedidoBar').classList.add('hidden');
   document.getElementById('resConfirmado').classList.add('hidden');
