@@ -1372,6 +1372,11 @@ async function guardarCambios(){
   const datos      = document.getElementById('edit-datos').value;
   const honorario  = importe - arancel;
 
+  // Mientras guarda: bloquear el botón para evitar doble envío
+  const btnGuardar = document.querySelector('#modal-editar .btn-primary');
+  const textoBtnGuardar = btnGuardar ? btnGuardar.textContent : '';
+  if(btnGuardar){ btnGuardar.disabled = true; btnGuardar.textContent = 'Guardando...'; }
+
   try {
     const payload = {
       accion: 'actualizarTramiteCompleto',
@@ -1385,8 +1390,16 @@ async function guardarCambios(){
     };
 
     const url = APPS_SCRIPT_URL + '?datos=' + encodeURIComponent(JSON.stringify(payload));
-    
-    // Actualizar local ANTES de cerrar el modal
+
+    // Esperar la respuesta del servidor: solo se da por guardado si confirma
+    const resp = await fetch(url);
+    const result = await resp.json();
+    if(!result.ok){
+      showToast('No se guardó: ' + (result.error || 'error del servidor'), 'error');
+      return;
+    }
+
+    // Guardado confirmado: actualizar la vista local
     const rowToUpdate = editingRow;
     rowToUpdate.organismo = organismo;
     rowToUpdate.tipo      = tipo;
@@ -1400,9 +1413,6 @@ async function guardarCambios(){
     rowToUpdate.formaPago = formaPago;
     rowToUpdate.datos     = datos;
 
-    // Mandar al servidor en segundo plano
-    fetch(url).catch(() => {});
-
     // Cerrar y re-renderizar con datos ya actualizados
     document.getElementById('modal-editar').classList.remove('active');
     editingRow = null;
@@ -1412,7 +1422,9 @@ async function guardarCambios(){
 
   } catch(err) {
     console.error('guardarCambios error:', err, err.stack);
-    showToast('Error al guardar cambios', 'error');
+    showToast('No se pudo confirmar el guardado. Probá de nuevo.', 'error');
+  } finally {
+    if(btnGuardar){ btnGuardar.disabled = false; btnGuardar.textContent = textoBtnGuardar; }
   }
 }
 
