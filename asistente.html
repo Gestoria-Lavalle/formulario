@@ -685,6 +685,77 @@ IMPORTANTE SOBRE PRECIOS Y MENSAJE DE PAGO:
 
 Respondé siempre en español, con tono profesional pero cálido. Sé conciso. Si el cliente manda documentos, analizalos y extraé los datos relevantes para el trámite.`;
 
+
+// ============================================================
+// ENVÍO SEGURO DE PEDIDOS (compartido por formulario y asistente)
+// - Cada pedido lleva un identificador único: si se reintenta, el
+//   servidor reconoce que es el mismo y NO lo duplica.
+// - Va por POST (sin límite de largo) y reintenta solo hasta 3 veces.
+// - Solo informa "ok" cuando el servidor devolvió un número de pedido.
+// ============================================================
+var _envioPedido = null; // { id, cuerpo } del último pedido enviado desde esta página
+
+function _nuevoIdPedido(){
+  return 'p' + Date.now().toString(36) + '-' +
+         Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 8);
+}
+
+function _esperar(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
+function _fetchJSON(url, opciones, timeoutMs){
+  var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, timeoutMs) : null;
+  var opts = Object.assign({}, opciones || {});
+  if(ctrl) opts.signal = ctrl.signal;
+  return fetch(url, opts)
+    .then(function(r){ return r.text(); })
+    .then(function(txt){ if(timer) clearTimeout(timer); return JSON.parse(txt); })
+    .catch(function(e){ if(timer) clearTimeout(timer); throw e; });
+}
+
+function enviarPedidoSeguro(scriptUrl, payload, onIntento){
+  var MAX_INTENTOS = 3;
+  var cuerpoBase = JSON.stringify(payload);
+  // Mismo contenido = mismo identificador (reintento). Contenido distinto = pedido nuevo.
+  if(!_envioPedido || _envioPedido.cuerpo !== cuerpoBase){
+    _envioPedido = { id: _nuevoIdPedido(), cuerpo: cuerpoBase };
+  }
+  var id = _envioPedido.id;
+  var cuerpo = JSON.stringify(Object.assign({}, payload, { idPedido: id }));
+
+  // Pregunta al servidor si ese pedido ya quedó registrado (solo lectura)
+  function consultar(){
+    var u = scriptUrl + '?datos=' + encodeURIComponent(JSON.stringify({ accion: 'consultarPedido', idPedido: id }));
+    return _fetchJSON(u, { method: 'GET' }, 20000)
+      .then(function(d){ return (d && d.registrado === true && d.nroPedido) ? d.nroPedido : null; })
+      .catch(function(){ return null; });
+  }
+
+  function intento(n){
+    if(onIntento){ try{ onIntento(n, MAX_INTENTOS); }catch(e){} }
+    return _fetchJSON(scriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: cuerpo
+      }, 45000)
+      .then(function(d){
+        if(d && d.ok && d.nroPedido) return { ok: true, nroPedido: d.nroPedido };
+        if(d && d.codigo === 'PEDIDO_VACIO') return { ok: false, definitivo: true, error: d.error };
+        throw new Error((d && d.error) || 'Respuesta inválida del servidor');
+      })
+      .catch(function(err){
+        console.error('Envío de pedido — intento ' + n + ' de ' + MAX_INTENTOS + ':', err);
+        // Antes de reintentar: ¿entró igual aunque la respuesta se haya perdido?
+        return _esperar(3000).then(consultar).then(function(nro){
+          if(nro) return { ok: true, nroPedido: nro };
+          if(n < MAX_INTENTOS) return _esperar(2000 * n).then(function(){ return intento(n + 1); });
+          return { ok: false, error: String((err && err.message) || err) };
+        });
+      });
+  }
+  return intento(1);
+}
+
 let conversation = [];
 let pendingFile = null;
 let pendingFileBase64 = null;
@@ -1010,12 +1081,22 @@ async function submitDatosCliente() {
   await registrarYMostrarBancarios();
 }
 
+let registrandoPedido = false; // evita doble envío por doble clic
+
 async function registrarYMostrarBancarios() {
+  if (registrandoPedido) return;
+  registrandoPedido = true;
   const totalGuardado = pendingPresupuesto?.total || 0;
   showTyping();
-  await registrarPedidoEnSheet();
-  removeTyping();
-  mostrarDatosBancarios(totalGuardado);
+  let registrado = false;
+  try {
+    registrado = await registrarPedidoEnSheet();
+  } finally {
+    registrandoPedido = false;
+    removeTyping();
+  }
+  // Los datos bancarios solo se muestran si el pedido quedó registrado
+  if (registrado) mostrarDatosBancarios(totalGuardado);
 }
 
 function mostrarDatosBancarios(total) {
@@ -1046,7 +1127,7 @@ async function registrarPedidoEnSheet() {
   console.log('registrarPedidoEnSheet - presupuesto:', pendingPresupuesto, 'cliente:', pendingCliente);
   if (!pendingPresupuesto || !pendingCliente) {
     console.error('Faltan datos para registrar:', { presupuesto: !!pendingPresupuesto, cliente: !!pendingCliente });
-    return;
+    return false;
   }
 
   const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzma66TR1P6WHj14iRQ9xvZc5xLKR86GGP9mc6uRNV08dxFi11Dz7n5lfbqUaJEqHYTVw/exec';
@@ -1089,20 +1170,11 @@ async function registrarPedidoEnSheet() {
   };
 
   try {
-    const url = APPS_SCRIPT_URL + '?datos=' + encodeURIComponent(JSON.stringify(payload));
     console.log('Enviando al Apps Script:', JSON.stringify(payload, null, 2));
     console.log('Trámites detalle:', payload.tramites.map(t => ({tipo: t.tipo, datos: t.datos})));
 
-    const resp = await fetch(url);
-    let result;
-    try { 
-      const text = await resp.text();
-      // Apps Script a veces envuelve en callback o redirige
-      const jsonMatch = text.match(/\{.*\}/s);
-      result = jsonMatch ? JSON.parse(jsonMatch[0]) : { ok: true, nroPedido: '?' };
-    } catch(e) { 
-      result = { ok: true, nroPedido: '?' }; 
-    }
+    // Envío seguro: identificador único + reintentos, sin duplicar
+    const result = await enviarPedidoSeguro(APPS_SCRIPT_URL, payload);
     console.log('Respuesta Apps Script:', result);
     if (result.ok) {
       // Si hay archivo adjunto, subirlo ahora que ya tenemos el nroPedido
@@ -1144,13 +1216,16 @@ async function registrarPedidoEnSheet() {
       pendingPresupuesto = null;
       pendingCliente = null;
       esperandoComprobante = false;
+      return true;
     } else {
       console.error('Error del Apps Script:', result.error);
-      addMessage('ai', 'Hubo un inconveniente al registrar el pedido. Por favor contactá al Estudio directamente.');
+      addMessage('ai', '⚠️ No pudimos confirmar el registro del pedido. Tocá de nuevo <strong>Confirmar pedido</strong> (no se duplica). Si el problema sigue, escribinos por WhatsApp al <strong>11-5645-5934</strong>.');
+      return false;
     }
   } catch(e) {
     console.error('Error registrando pedido:', e);
-    addMessage('ai', 'Error de conexión al registrar el pedido. Por favor intentá de nuevo.');
+    addMessage('ai', '⚠️ No pudimos confirmar el registro del pedido. Tocá de nuevo <strong>Confirmar pedido</strong> (no se duplica). Si el problema sigue, escribinos por WhatsApp al <strong>11-5645-5934</strong>.');
+    return false;
   }
 }
 </script>
